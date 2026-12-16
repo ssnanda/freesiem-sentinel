@@ -11192,12 +11192,9 @@ function synchy_deactivate_plugins_for_deleted_sync_path(string $relative_path):
 		return;
 	}
 
-	$plugin_root = explode('/', $plugin_relative)[0] ?? '';
-
-	if ($plugin_root === '') {
-		return;
-	}
-
+	// Only losing the plugin's main file means the plugin is gone. A plugin update routinely deletes
+	// other files (e.g. hashed JS bundles such as Site Kit's) and must leave it active here: a later
+	// Sync would not turn it back on, because active_plugins did not change on the source.
 	foreach ((array) get_option('active_plugins', []) as $active_plugin) {
 		$active_plugin = wp_normalize_path((string) $active_plugin);
 
@@ -11205,7 +11202,7 @@ function synchy_deactivate_plugins_for_deleted_sync_path(string $relative_path):
 			continue;
 		}
 
-		if ($active_plugin === $plugin_relative || str_starts_with($active_plugin, $plugin_root . '/')) {
+		if ($active_plugin === $plugin_relative) {
 			deactivate_plugins($active_plugin, true, false);
 		}
 	}

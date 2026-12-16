@@ -24,6 +24,12 @@ $hostinger_plugin_dir = $content_dir . '/plugins/hostinger';
 $hostinger_plugin_dir_created = !is_dir($hostinger_plugin_dir);
 $hostinger_plugin_file = $hostinger_plugin_dir . '/synchy-delete-smoke-keep.txt';
 
+$update_plugin = 'synchy-delete-smoke-plugin/synchy-delete-smoke-plugin.php';
+$update_plugin_dir = $content_dir . '/plugins/synchy-delete-smoke-plugin';
+$update_plugin_main = $content_dir . '/plugins/' . $update_plugin;
+$update_plugin_asset = $update_plugin_dir . '/old-bundle.js';
+$active_plugins_before = (array) get_option('active_plugins', []);
+
 $assert = static function (bool $condition, string $message): void {
 	if (!$condition) {
 		throw new RuntimeException($message);
@@ -165,8 +171,38 @@ try {
 	$assert((int) $result['deletedFiles'] === 2, 'Expected exactly the two valid files to be deleted.');
 	$assert(is_dir($mu_dir), 'Expected wp-content/mu-plugins to survive the mixed package.');
 
+	// Receiver: a plugin update that drops an old asset leaves the plugin active...
+	wp_mkdir_p($update_plugin_dir);
+	file_put_contents($update_plugin_main, "<?php\n/* Plugin Name: Synchy Delete Smoke */\n");
+	file_put_contents($update_plugin_asset, "old\n");
+	update_option('active_plugins', array_merge($active_plugins_before, [$update_plugin]));
+	$result = synchy_apply_sync_deleted_paths([
+		'files' => ['deletedPaths' => ['plugins/synchy-delete-smoke-plugin/old-bundle.js']],
+	]);
+	$assert(!is_wp_error($result) && !file_exists($update_plugin_asset), 'Expected the old plugin asset to be deleted.');
+	$assert(in_array($update_plugin, (array) get_option('active_plugins', []), true), 'Expected a plugin to stay active when only a non-main file is deleted.');
+
+	// ...but removing its main file deactivates it.
+	$result = synchy_apply_sync_deleted_paths([
+		'files' => ['deletedPaths' => ['plugins/' . $update_plugin]],
+	]);
+	$assert(!is_wp_error($result) && !file_exists($update_plugin_main), 'Expected the plugin main file to be deleted.');
+	$assert(!in_array($update_plugin, (array) get_option('active_plugins', []), true), 'Expected a plugin to be deactivated when its main file is deleted.');
+
 	echo "synchy-sync-delete-smoke: ok\n";
 } finally {
+	update_option('active_plugins', $active_plugins_before);
+
+	foreach ([$update_plugin_main, $update_plugin_asset] as $update_plugin_file) {
+		if (is_file($update_plugin_file)) {
+			@unlink($update_plugin_file);
+		}
+	}
+
+	if (is_dir($update_plugin_dir)) {
+		@rmdir($update_plugin_dir);
+	}
+
 	if (is_file($detect_file)) {
 		@unlink($detect_file);
 	}
