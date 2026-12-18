@@ -523,6 +523,7 @@ function synchy_get_export_defaults(): array
 		'package_mode' => 'full_export',
 		'output_directory' => synchy_get_default_output_directory(),
 		'package_name' => '',
+		'exclude_api_keys' => 1,
 		'exclude_vcs' => 1,
 		'exclude_local_dev' => 1,
 		'exclude_os_junk' => 1,
@@ -5997,7 +5998,7 @@ function synchy_get_export_included_items(): array
 	return [
 		[
 			'label' => __('WordPress database', 'synchy'),
-			'description' => __('Full SQL export of the current WordPress database.', 'synchy'),
+			'description' => __('Full SQL export of the current WordPress database, without API keys when that filter is on.', 'synchy'),
 		],
 		[
 			'label' => __('WordPress core files', 'synchy'),
@@ -6029,6 +6030,12 @@ function synchy_get_export_included_items(): array
 function synchy_get_export_filter_groups(): array
 {
 	return [
+		// Also strips credentials from the database dump; see synchy_redact_export_row().
+		'exclude_api_keys' => [
+			'label' => __('API keys and credentials', 'synchy'),
+			'description' => __('Blanks API keys, tokens, secrets and saved passwords in the database. Re-enter them after a restore.', 'synchy'),
+			'patterns' => ['wp-config.php', 'wp-config.php.*', 'synchy-config-backups/', '.env', '.env.*', 'wp-content/plugins/ajcore/config/synced-settings.json'],
+		],
 		'exclude_vcs' => [
 			'label' => __('Version control artifacts', 'synchy'),
 			'description' => __('Skip repository metadata and automation files that do not belong in a restore package.', 'synchy'),
@@ -7626,7 +7633,182 @@ function synchy_sql_value($value): string
 	return "'" . synchy_sql_escape_string((string) $value) . "'";
 }
 
-function synchy_write_database_dump(string $file_path)
+/**
+ * Whether a setting, meta or JSON key name holds an API key or other credential. Anchored at the
+ * end of the name so labels, expiry times and identifiers (finding_key, token_expires_at,
+ * password_reset_subject) are left alone.
+ */
+function synchy_is_secret_name(string $name): bool
+{
+	$name = (string) preg_replace('/([a-z0-9])([A-Z])/', '$1_$2', $name);
+	$name = trim(strtolower((string) preg_replace('/[^A-Za-z0-9]+/', '_', $name)), '_');
+
+	$is_secret = (bool) preg_match(
+		'/(^|_)('
+		. '(api|secret|private|access|consumer|license|licence|encryption|auth|client|signing|webhook|publishable|site|app|application|cloudflare|maps|jwt|hmac|rest|live|test)_?key'
+		. '|apikey|secret|hmac|bearer|token|(access|refresh|auth|api|bearer)_tokens'
+		. '|password|passwd|passphrase|pwd|(smtp|mail|imap|db|database|user|app|ftp|sftp|proxy|auth)_?pass|bypass_code'
+		. '|credentials?|service_account(_json)?|webhook_url|access_url'
+		. ')(_\d+)?$/',
+		$name
+	);
+
+	return (bool) apply_filters('synchy_is_secret_name', $is_secret, $name);
+}
+
+function synchy_is_secret_value(string $value): bool
+{
+	return (bool) preg_match(
+		'/^\s*(ajenc\d+:|(sk|rk|pk)_(live|test)_|whsec_|sk-[A-Za-z0-9_-]{20}|AIza[A-Za-z0-9_-]{30}|gh[pousr]_[A-Za-z0-9]{20}|github_pat_|xox[abeprs]-|SG\.[A-Za-z0-9_-]{10}|(AKIA|ASIA)[A-Z0-9]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|eyJ[A-Za-z0-9_-]+\.eyJ)/',
+		$value
+	);
+}
+
+/**
+ * Blanks credentials in a value, descending into arrays, JSON and serialized data. Structure and
+ * non-secret settings are kept, and anything without a secret is returned byte-for-byte unchanged.
+ */
+function synchy_redact_secrets($value, bool $secret = false)
+{
+	if (is_array($value) || $value instanceof stdClass) {
+		$result = $value;
+
+		foreach ((array) $value as $key => $item) {
+			$clean = synchy_redact_secrets($item, $secret || (is_string($key) && synchy_is_secret_name($key)));
+
+			if (is_array($result)) {
+				$result[$key] = $clean;
+			} elseif ($clean !== $item) {
+				// Copy on first change: the caller compares against the original object.
+				$result = $result === $value ? clone $value : $result;
+				$result->{$key} = $clean;
+			}
+		}
+
+		return $result;
+	}
+
+	if (is_object($value)) {
+		// Incomplete class instances cannot be edited, so drop the object if it holds a secret.
+		$properties = [];
+
+		foreach ((array) $value as $key => $item) {
+			// Private/protected property names are stored as "\0Class\0name".
+			$parts = explode("\0", (string) $key);
+			$properties[(string) end($parts)] = $item;
+		}
+
+		return synchy_redact_secrets($properties, $secret) === $properties ? $value : '';
+	}
+
+	if (is_int($value) || is_float($value)) {
+		return $secret && strlen((string) $value) > 3 ? '' : $value;
+	}
+
+	if (!is_string($value) || $value === '') {
+		return $value;
+	}
+
+	if (synchy_is_secret_value($value)) {
+		return '';
+	}
+
+	if (is_serialized($value)) {
+		$data = @unserialize(trim($value), ['allowed_classes' => ['stdClass']]);
+
+		if ($data === false && trim($value) !== 'b:0;') {
+			// Unreadable to WordPress as well; do not ship it if it could hold a credential.
+			return $secret || preg_match('/key|secret|token|pass|credential|ajenc\d/i', $value) ? '' : $value;
+		}
+
+		$clean = synchy_redact_secrets($data, $secret);
+
+		return $clean === $data ? $value : serialize($clean);
+	}
+
+	if (preg_match('/^\s*[\[{]/', $value)) {
+		$data = json_decode($value, false, 512, JSON_BIGINT_AS_STRING);
+
+		if (is_array($data) || is_object($data)) {
+			$clean = synchy_redact_secrets($data, $secret);
+
+			return $clean === $data ? $value : (string) wp_json_encode($clean, JSON_UNESCAPED_SLASHES);
+		}
+	}
+
+	// On/off switches such as "disable_password" are settings, not credentials.
+	if ($secret && !in_array(strtolower(trim($value)), ['0', '1', 'yes', 'no', 'on', 'off', 'true', 'false'], true)) {
+		return '';
+	}
+
+	return $value;
+}
+
+/**
+ * Tables holding nothing but issued API credentials: structure is exported, rows are not.
+ */
+function synchy_is_api_credential_table(string $table): bool
+{
+	return (bool) preg_match('/(woocommerce_api_keys|lifterlms_api_keys|ajwpai_tokens)$/', $table);
+}
+
+/**
+ * Returns the row with API keys blanked, or null when the whole row should be left out.
+ *
+ * @param string[] $unique_columns Columns that need distinct values for the import to succeed.
+ */
+function synchy_redact_export_row(string $table, array $row, array $unique_columns): ?array
+{
+	global $wpdb;
+
+	if ($table === $wpdb->users) {
+		return $row; // Login password hashes are needed to sign in after a restore.
+	}
+
+	$name_column = isset($row['option_name']) ? 'option_name' : (isset($row['meta_key']) ? 'meta_key' : '');
+	$name = $name_column === '' ? '' : (string) $row[$name_column];
+
+	// Transients are rebuilt on demand and can cache tokens or raw API responses; token
+	// registries list tokens this site issued.
+	if ($name_column === 'option_name' && preg_match('/^_(site_)?transient_|_token_registry$/', $name)) {
+		return null;
+	}
+
+	if ($table === $wpdb->usermeta) {
+		if (in_array($name, ['session_tokens', '_application_passwords'], true)) {
+			return null;
+		}
+
+		// Two-factor enrolment is login data, like the password hash.
+		if (preg_match('/tfa|2fa|totp|two_?factor/i', $name)) {
+			return $row;
+		}
+	}
+
+	$name_is_secret = $name !== '' && synchy_is_secret_name($name);
+
+	foreach ($row as $column => $value) {
+		if (!is_string($value) || $value === '' || $column === $name_column) {
+			continue;
+		}
+
+		$is_value_column = in_array($column, ['option_value', 'meta_value', 'value'], true);
+		// Plain "token" columns are per-record share/tracking links, and post_password protects
+		// a page; neither is an API key.
+		$secret = $is_value_column
+			? $name_is_secret
+			: !in_array($column, ['token', 'tracking_token', 'post_password'], true) && synchy_is_secret_name((string) $column);
+		$clean = synchy_redact_secrets($value, $secret);
+
+		if ($clean !== $value) {
+			$row[$column] = in_array($column, $unique_columns, true) ? wp_generate_password(20, false, false) : $clean;
+		}
+	}
+
+	return $row;
+}
+
+function synchy_write_database_dump(string $file_path, bool $strip_api_keys = true)
 {
 	global $wpdb;
 
@@ -7701,6 +7883,19 @@ function synchy_write_database_dump(string $file_path)
 			continue;
 		}
 
+		if ($strip_api_keys && synchy_is_api_credential_table($table)) {
+			$write("\n");
+			continue;
+		}
+
+		$unique_columns = [];
+
+		if ($strip_api_keys) {
+			foreach ((array) $wpdb->get_results("SHOW INDEX FROM `{$table_name}` WHERE Non_unique = 0", ARRAY_A) as $index) {
+				$unique_columns[] = (string) ($index['Column_name'] ?? '');
+			}
+		}
+
 		$limit = 250;
 
 		for ($offset = 0; $offset < $total_rows; $offset += $limit) {
@@ -7714,6 +7909,14 @@ function synchy_write_database_dump(string $file_path)
 			}
 
 			foreach ($rows as $row) {
+				if ($strip_api_keys) {
+					$row = synchy_redact_export_row($table, $row, $unique_columns);
+
+					if ($row === null) {
+						continue;
+					}
+				}
+
 				$columns = array_map(
 					static fn(string $column): string => '`' . str_replace('`', '``', $column) . '`',
 					array_keys($row)
@@ -8192,7 +8395,7 @@ function synchy_process_export_job(array $job): array
 			return synchy_update_export_job($job);
 
 		case 'dumping_database':
-			$database_dump = synchy_write_database_dump((string) $job['database_path']);
+			$database_dump = synchy_write_database_dump((string) $job['database_path'], !empty($job['options']['exclude_api_keys']));
 
 			if (is_wp_error($database_dump)) {
 				return synchy_mark_export_job_error($job, $database_dump->get_error_message());
