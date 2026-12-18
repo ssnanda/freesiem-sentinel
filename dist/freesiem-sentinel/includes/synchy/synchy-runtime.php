@@ -12877,7 +12877,17 @@ function synchy_render_root_installer(string $installer_source)
 	}
 
 	$access_token = wp_generate_password(32, false, false);
-	$tokenized_installer = str_replace('__SYNCHY_ACCESS_TOKEN__', synchy_escape_php_single_quoted_string($access_token), $installer_contents);
+	// Only the first match, the constant: installers from before 1.0.170 compare against the same
+	// placeholder further down, and replacing that too would switch the check off.
+	$tokenized_installer = (string) preg_replace('/__SYNCHY_ACCESS_TOKEN__/', $access_token, $installer_contents, 1, $token_count);
+
+	if ($token_count !== 1) {
+		return new WP_Error(
+			'synchy_import_lock_installer_failed',
+			__('This installer.php cannot be locked with an access token. Export the package again and retry.', 'synchy'),
+			['step' => 'place_installer_in_root']
+		);
+	}
 
 	return [
 		'accessToken' => $access_token,
@@ -13286,6 +13296,22 @@ function synchy_render_ddev_export_instructions(): void
 					<span><?php esc_html_e('Runs the PowerShell helper and creates the DDEV site under $HOME\\Projects\\sites.', 'synchy'); ?></span>
 				</div>
 			</div>
+		</div>
+	</details>
+	<?php
+}
+
+function synchy_render_cli_restore_instructions(): void
+{
+	$last_export = synchy_get_last_export();
+	$archive = (string) ($last_export['artifacts']['archive']['filename'] ?? '');
+	$command = 'wp freesiem restore ' . ($archive !== '' ? $archive : 'package.zip') . ' --new-url=https://new-site.example.com';
+	?>
+	<details class="synchy-quick-link">
+		<summary><?php esc_html_e('Restore from Terminal', 'synchy'); ?></summary>
+		<div class="synchy-stack synchy-stack--compact synchy-quick-link__body">
+			<input type="text" class="large-text code" readonly onclick="this.select();" aria-label="<?php esc_attr_e('Restore command', 'synchy'); ?>" value="<?php echo esc_attr($command); ?>" />
+			<p class="synchy-field-note"><?php esc_html_e('Run in the new site\'s WordPress folder, with Sentinel active. Replaces that site\'s database and files. Keep the zip outside the web folder.', 'synchy'); ?></p>
 		</div>
 	</details>
 	<?php
@@ -13877,6 +13903,7 @@ function synchy_render_export_import_page(array $current): void
 			<div class="synchy-quick-links-menu">
 				<?php synchy_render_export_history($export_history, 'synchy-export'); ?>
 				<?php synchy_render_ddev_export_instructions(); ?>
+				<?php synchy_render_cli_restore_instructions(); ?>
 				<?php synchy_render_hostinger_export_instructions(); ?>
 				<?php synchy_render_what_import_does_instructions(); ?>
 			</div>

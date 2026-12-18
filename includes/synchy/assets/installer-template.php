@@ -537,9 +537,21 @@ function synchyInstallerExtractArchive(string $archivePath, string $extractDirec
 		throw new RuntimeException('Could not open the Backup & Restore archive for extraction.');
 	}
 
-	if (!$zip->extractTo($extractDirectory)) {
-		$zip->close();
-		throw new RuntimeException('Could not extract the Backup & Restore archive into the restore workspace.');
+	$total = $zip->numFiles;
+
+	for ($offset = 0; $offset < $total; $offset += 50) {
+		$names = [];
+
+		for ($index = $offset; $index < min($offset + 50, $total); $index++) {
+			$names[] = (string) $zip->getNameIndex($index);
+		}
+
+		if (!$zip->extractTo($extractDirectory, $names)) {
+			$zip->close();
+			throw new RuntimeException('Could not extract the Backup & Restore archive into the restore workspace.');
+		}
+
+		SynchyInstallerProgress::update('extract', $offset + count($names), $total, 'files');
 	}
 
 	$zip->close();
@@ -650,7 +662,8 @@ function synchyInstallerDropDatabaseObjects(mysqli $connection, array &$messages
 	$result->free();
 	@$connection->query('SET FOREIGN_KEY_CHECKS=0');
 
-	foreach ($objects as $object) {
+	foreach ($objects as $position => $object) {
+		SynchyInstallerProgress::update('drop', $position, count($objects), 'tables');
 		$sql = ($object['type'] === 'VIEW' ? 'DROP VIEW IF EXISTS ' : 'DROP TABLE IF EXISTS ') . synchyInstallerQuoteIdentifier($object['name']);
 
 		if (!$connection->query($sql)) {
@@ -741,10 +754,15 @@ function synchyInstallerIterateSqlStatements(string $sqlPath, callable $callback
 function synchyInstallerImportDatabase(string $sqlPath, mysqli $connection, array &$messages): void
 {
 	@$connection->query('SET FOREIGN_KEY_CHECKS=0');
+	$total_bytes = (int) filesize($sqlPath);
+	$done_bytes = 0;
 
 	$count = synchyInstallerIterateSqlStatements(
 		$sqlPath,
-		static function (string $statement) use ($connection): void {
+		static function (string $statement) use ($connection, $total_bytes, &$done_bytes): void {
+			$done_bytes += strlen($statement) + 1;
+			SynchyInstallerProgress::update('import', (int) ($done_bytes / 1024), (int) ($total_bytes / 1024), 'KB');
+
 			if ($statement === '') {
 				return;
 			}
@@ -1008,7 +1026,7 @@ function synchyInstallerUpdateRow(mysqli $connection, string $tableName, array $
 	$statement->close();
 }
 
-function synchyInstallerSearchReplace(string $search, string $replace, mysqli $connection, array &$messages, array &$warnings): void
+function synchyInstallerSearchReplace(string $search, string $replace, mysqli $connection, array &$messages, array &$warnings, int $pass = 0, int $passes = 1): void
 {
 	if ($search === '' || $replace === '' || $search === $replace) {
 		return;
@@ -1033,7 +1051,8 @@ function synchyInstallerSearchReplace(string $search, string $replace, mysqli $c
 	$result->free();
 	$total_updates = 0;
 
-	foreach ($tables as $tableName) {
+	foreach ($tables as $position => $tableName) {
+		SynchyInstallerProgress::update('urls', $pass * count($tables) + $position, $passes * count($tables), 'tables');
 		$columns_result = @$connection->query('SHOW FULL COLUMNS FROM ' . synchyInstallerQuoteIdentifier($tableName));
 
 		if (!$columns_result instanceof mysqli_result) {
@@ -1295,8 +1314,12 @@ function synchyInstallerCopyFiles(string $extractDirectory, string $wordpressRoo
 {
 	$directory = new RecursiveDirectoryIterator($extractDirectory, FilesystemIterator::SKIP_DOTS);
 	$iterator = new RecursiveIteratorIterator($directory, RecursiveIteratorIterator::SELF_FIRST);
+	SynchyInstallerProgress::update('copy');
+	$total = iterator_count($iterator);
+	$done = 0;
 
 	foreach ($iterator as $item) {
+		SynchyInstallerProgress::update('copy', ++$done, $total, 'files');
 		$source_path = str_replace('\\', '/', $item->getPathname());
 		$relative_path = ltrim(substr($source_path, strlen(rtrim(str_replace('\\', '/', $extractDirectory), '/'))), '/');
 
@@ -1381,6 +1404,207 @@ HTACCESS;
 	$messages[] = 'Created .htaccess with WordPress rewrite rules for ' . $rewrite_base . '.';
 }
 
+/**
+ * Restore progress, kept in a small JSON file beside the extracted package so it survives a closed
+ * tab or a proxy timeout. A lock held for the whole run stops a second restore from starting and,
+ * because the system frees it if PHP is killed, tells a slow restore from a dead one.
+ */
+final class SynchyInstallerProgress
+{
+	private const STAGES = [
+		'check' => ['Checking package', 0, 5],
+		'extract' => ['Extracting files', 5, 25],
+		'drop' => ['Clearing destination database', 25, 27],
+		'import' => ['Importing database', 27, 55],
+		'urls' => ['Updating site URLs', 55, 75],
+		'copy' => ['Copying files', 76, 99],
+	];
+
+	private static string $file = '';
+	private static array $status = [];
+	private static float $lastWrite = 0.0;
+	private static bool $hasDatabase = true;
+
+	/** @var callable|null Receives each status; used by the WP-CLI restore command. */
+	public static $listener = null;
+
+	/** @var resource|null */
+	private static $lock = null;
+
+	public static function start(string $workspaceRoot, string $runId, bool $hasDatabase): void
+	{
+		synchyInstallerEnsureDirectory($workspaceRoot);
+		$handle = @fopen(synchyInstallerPath($workspaceRoot, 'restore.lock'), 'c');
+		$locked = false;
+
+		if ($handle !== false) {
+			// A status check holds the lock for an instant, so try more than once.
+			for ($attempt = 0; $attempt < 5 && !$locked; $attempt++) {
+				$would_block = 0;
+				$locked = flock($handle, LOCK_EX | LOCK_NB, $would_block);
+
+				if (!$locked && !$would_block) {
+					break; // Locks are not supported on this filesystem.
+				}
+
+				if (!$locked) {
+					usleep(100000);
+				}
+			}
+
+			if (!$locked && $would_block) {
+				fclose($handle);
+				throw new RuntimeException('A restore is already running. Wait for it to finish.');
+			}
+		}
+
+		if (!$locked && (self::read($workspaceRoot)['state'] ?? '') === 'running') {
+			throw new RuntimeException('A restore is already running. Wait for it to finish.');
+		}
+
+		self::$lock = $locked ? $handle : null;
+		self::$file = synchyInstallerPath($workspaceRoot, 'status.json');
+		self::$hasDatabase = $hasDatabase;
+		self::$status = [
+			'state' => 'running',
+			'run' => $runId,
+			'stage' => 'Starting',
+			'percent' => 0,
+			'detail' => '',
+			'started_at' => time(),
+			'updated_at' => time(),
+			'locked' => $locked,
+			'error' => '',
+			'messages' => [],
+		];
+		self::write();
+
+		register_shutdown_function(static function (): void {
+			if ((self::$status['state'] ?? '') === 'running') {
+				$error = error_get_last();
+				self::finish('failed', 'The restore stopped unexpectedly' . ($error !== null ? ': ' . $error['message'] : '.'));
+			}
+		});
+	}
+
+	public static function update(string $stage, int $done = 0, int $total = 0, string $unit = ''): void
+	{
+		if (self::$file === '') {
+			return;
+		}
+
+		[$label, $from, $to] = self::STAGES[$stage];
+
+		if (!self::$hasDatabase && $stage === 'extract') {
+			$to = 45;
+		} elseif (!self::$hasDatabase && $stage === 'copy') {
+			$from = 45;
+		}
+
+		$new_stage = self::$status['stage'] !== $label;
+
+		if (!$new_stage && microtime(true) - self::$lastWrite < 0.5) {
+			return;
+		}
+
+		$fraction = $total > 0 ? min(1, $done / $total) : 0;
+		self::$status['stage'] = $label;
+		self::$status['percent'] = max((int) self::$status['percent'], (int) floor($from + ($to - $from) * $fraction));
+		self::$status['detail'] = $total > 0 && $unit !== '' ? number_format(min($done, $total)) . ' / ' . number_format($total) . ' ' . $unit : '';
+		self::write();
+	}
+
+	public static function finish(string $state, string $error = '', array $messages = []): void
+	{
+		self::$status['state'] = $state;
+		self::$status['error'] = $error;
+		self::$status['messages'] = $messages;
+		self::$status['detail'] = '';
+
+		if ($state === 'complete') {
+			self::$status['stage'] = 'Restore complete';
+			self::$status['percent'] = 100;
+		}
+
+		self::write();
+
+		if (self::$lock !== null) {
+			flock(self::$lock, LOCK_UN);
+			fclose(self::$lock);
+			self::$lock = null;
+		}
+	}
+
+	public static function read(string $workspaceRoot): array
+	{
+		$contents = @file_get_contents(synchyInstallerPath($workspaceRoot, 'status.json'));
+		$status = is_string($contents) ? json_decode($contents, true) : null;
+
+		if (!is_array($status) || !isset($status['state'])) {
+			return ['state' => 'idle', 'run' => '', 'stage' => 'Not started', 'percent' => 0, 'detail' => '', 'error' => '', 'messages' => []];
+		}
+
+		if ($status['state'] === 'running' && !self::isAlive($workspaceRoot, $status)) {
+			$status['state'] = 'failed';
+			$status['error'] = 'The restore stopped during "' . $status['stage'] . '", probably because the server ended it. The site may be incomplete; run the restore again.';
+		}
+
+		return $status;
+	}
+
+	private static function isAlive(string $workspaceRoot, array $status): bool
+	{
+		$age = time() - (int) ($status['updated_at'] ?? 0);
+
+		if ($age < 10) {
+			return true;
+		}
+
+		if (empty($status['locked'])) {
+			return $age < 900;
+		}
+
+		$handle = @fopen(synchyInstallerPath($workspaceRoot, 'restore.lock'), 'r');
+
+		if ($handle === false) {
+			return false;
+		}
+
+		$would_block = 0;
+		$free = flock($handle, LOCK_SH | LOCK_NB, $would_block);
+
+		if ($free) {
+			flock($handle, LOCK_UN);
+		}
+
+		fclose($handle);
+
+		return !$free;
+	}
+
+	private static function write(): void
+	{
+		self::$lastWrite = microtime(true);
+		self::$status['updated_at'] = time();
+		$json = json_encode(self::$status, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+		$temporary = self::$file . '.tmp';
+
+		// Replace in one step so a status check never reads half a file.
+		if ($json !== false && @file_put_contents($temporary, $json) !== false) {
+			@rename($temporary, self::$file);
+		}
+
+		if (self::$listener !== null) {
+			(self::$listener)(self::$status);
+		}
+	}
+}
+
+// The WP-CLI restore command loads this file for its functions only.
+if (defined('SYNCHY_INSTALLER_LIBRARY')) {
+	return;
+}
+
 $messages = [];
 $cleanup_messages = [];
 $warnings = [];
@@ -1401,10 +1625,28 @@ $extract_directory = synchyInstallerPath($workspace_root, 'extracted');
 $database_path = synchyInstallerPath($extract_directory, 'synchy/database.sql');
 $expected_archive_size = synchyInstallerExpectedArchiveSize();
 $actual_archive_size = $archive_path !== '' && is_readable($archive_path) ? (int) filesize($archive_path) : 0;
-$archive_has_database = $archive_path !== '' ? synchyInstallerArchiveContainsDatabase($archive_path) : false;
-$token_required = SYNCHY_INSTALLER_ACCESS_TOKEN !== '' && SYNCHY_INSTALLER_ACCESS_TOKEN !== '__SYNCHY_ACCESS_TOKEN__';
+// Do not compare with the placeholder itself: building the installer replaces it everywhere.
+$token_required = synchyInstallerConfiguredValue(SYNCHY_INSTALLER_ACCESS_TOKEN) !== '';
 $provided_token = isset($_REQUEST['token']) ? trim((string) $_REQUEST['token']) : '';
 $authorized = !$token_required || ($provided_token !== '' && hash_equals(SYNCHY_INSTALLER_ACCESS_TOKEN, $provided_token));
+
+// Polled by this page; also usable from a terminal: curl 'https://example.com/installer.php?status=1'
+if (isset($_GET['status'])) {
+	header('Content-Type: application/json; charset=utf-8');
+	header('Cache-Control: no-store, no-cache, must-revalidate');
+	header('X-LiteSpeed-Cache-Control: no-cache');
+
+	if (!$authorized) {
+		http_response_code(403);
+		exit('{"state":"locked"}');
+	}
+
+	$status = SynchyInstallerProgress::read($workspace_root);
+	unset($status['messages'], $status['locked']);
+	exit((string) json_encode($status, JSON_UNESCAPED_SLASHES));
+}
+
+$archive_has_database = $archive_path !== '' ? synchyInstallerArchiveContainsDatabase($archive_path) : false;
 $detected_destination_url = synchyInstallerNormalizeUrl(synchyInstallerCurrentSiteUrl());
 $destination_url = synchyInstallerNormalizeUrl(synchyInstallerPostedString('destination_url', $detected_destination_url));
 $config_defaults = synchyInstallerReadWordPressConfigDefaults($wordpress_root, $source_db_prefix);
@@ -1455,6 +1697,7 @@ if ($request_method === 'POST') {
 		}
 	} elseif ($action === 'run_restore') {
 		$connection = null;
+		$restore_started = false;
 
 		if (!isset($_POST['confirm_backup']) || $_POST['confirm_backup'] !== '1') {
 			$errors[] = 'Confirm that you created a backup of the destination site before running the restore.';
@@ -1481,6 +1724,9 @@ if ($request_method === 'POST') {
 				throw new RuntimeException('Resolve the installer preflight errors before attempting the restore.');
 			}
 
+			SynchyInstallerProgress::start($workspace_root, substr((string) preg_replace('/[^a-z0-9]/i', '', synchyInstallerPostedString('run_id')), 0, 64), $archive_has_database);
+			$restore_started = true;
+			SynchyInstallerProgress::update('check');
 			synchyInstallerValidateArchive($archive_path);
 			synchyInstallerWriteMaintenanceFile($wordpress_root);
 			synchyInstallerExtractArchive($archive_path, $extract_directory, $messages);
@@ -1506,9 +1752,9 @@ if ($request_method === 'POST') {
 					$pairs[$source_url] = [$source_url, $destination_url];
 				}
 
-				foreach ($pairs as $pair) {
+				foreach (array_values($pairs) as $pass => $pair) {
 					if ($pair[0] !== '' && $pair[1] !== '' && $pair[0] !== $pair[1]) {
-						synchyInstallerSearchReplace($pair[0], $pair[1], $connection, $messages, $warnings);
+						synchyInstallerSearchReplace($pair[0], $pair[1], $connection, $messages, $warnings, $pass, count($pairs));
 					}
 				}
 
@@ -1532,9 +1778,17 @@ if ($request_method === 'POST') {
 			$connection->close();
 		}
 
-		synchyInstallerRemoveMaintenanceFile($wordpress_root);
+		// A refused second attempt must not touch the restore that is still running.
+		if ($restore_started) {
+			synchyInstallerRemoveMaintenanceFile($wordpress_root);
+			SynchyInstallerProgress::finish($restore_complete ? 'complete' : 'failed', $restore_complete ? '' : implode(' ', $errors), $messages);
+		}
 	} elseif ($action === 'cleanup_after_restore') {
 		try {
+			if (SynchyInstallerProgress::read($workspace_root)['state'] === 'running') {
+				throw new RuntimeException('A restore is still running. Clean up after it finishes.');
+			}
+
 			$cleanup_targets = synchyInstallerBuildCleanupTargets($wordpress_root, $package_directory, $archive_path, $workspace_root);
 
 			if ($cleanup_targets === []) {
@@ -1549,8 +1803,25 @@ if ($request_method === 'POST') {
 	}
 }
 
+$restore_status = $authorized ? SynchyInstallerProgress::read($workspace_root) : ['state' => 'idle'];
+$restore_running = $restore_status['state'] === 'running';
+
+// Reloading the page shows how the last restore ended instead of offering to run it again.
+if ($request_method !== 'POST' && !isset($_GET['restart'])) {
+	if ($restore_status['state'] === 'complete') {
+		$restore_complete = true;
+		$messages = array_map('strval', (array) $restore_status['messages']);
+	} elseif ($restore_status['state'] === 'failed') {
+		$errors_from_last_run = (string) $restore_status['error'];
+	}
+}
+
 $warnings = array_values(array_unique($warnings));
 $cleanup_targets = synchyInstallerBuildCleanupTargets($wordpress_root, $package_directory, $archive_path, $workspace_root);
+
+if (!$authorized) {
+	http_response_code(403);
+}
 ?><!doctype html>
 <html lang="en">
 <head>
@@ -1596,6 +1867,10 @@ a{color:#1e7bc8}
 .cleanup-list{display:grid;gap:10px;margin:0;padding:0;list-style:none}
 .cleanup-list li{display:grid;gap:4px;padding:12px 14px;border:1px solid #d7e1da;border-radius:14px;background:#fff}
 .cleanup-list strong{display:block}
+.progress{margin:18px 0}
+.progress[hidden],form[hidden]{display:none}
+.progress-top{display:flex;justify-content:space-between;gap:12px}
+.progress progress{width:100%;height:16px;margin:8px 0;accent-color:#16824f}
 @media (max-width: 760px){body{padding:18px}.shell{padding:22px}.grid,.meta,.field-grid{grid-template-columns:1fr}h1{font-size:34px}}
 </style>
 </head>
@@ -1610,7 +1885,22 @@ a{color:#1e7bc8}
 			<strong>Installer locked.</strong>
 			<p>Open this installer with the full tokenized URL provided by Backup & Restore.</p>
 		</div>
+</div>
+</body>
+</html>
+		<?php exit; // Paths and database details stay hidden without the token. ?>
 	<?php endif; ?>
+
+	<?php if (!empty($errors_from_last_run)) : ?>
+		<div class="notice error"><strong>Last restore failed.</strong> <?php echo synchyInstallerEscape($errors_from_last_run); ?></div>
+	<?php endif; ?>
+
+	<div class="card progress" id="restore-progress" aria-live="polite" data-running="<?php echo $restore_running ? '1' : '0'; ?>" <?php echo $restore_running ? '' : 'hidden'; ?>>
+		<div class="progress-top"><strong data-stage><?php echo synchyInstallerEscape((string) ($restore_status['stage'] ?? '')); ?></strong><strong data-percent><?php echo (int) ($restore_status['percent'] ?? 0); ?>%</strong></div>
+		<progress max="100" value="<?php echo (int) ($restore_status['percent'] ?? 0); ?>"></progress>
+		<div class="progress-top"><span data-detail></span><span data-elapsed></span></div>
+		<p class="hint" data-note>Safe to close this tab; the restore continues on the server.</p>
+	</div>
 
 	<?php foreach ($errors as $error) : ?>
 		<div class="notice error"><?php echo synchyInstallerEscape($error); ?></div>
@@ -1770,7 +2060,7 @@ a{color:#1e7bc8}
 	</div>
 
 	<?php if (!$restore_complete && !$cleanup_complete) : ?>
-		<form method="post">
+		<form method="post" id="restore-form" <?php echo $restore_running ? 'hidden' : ''; ?>>
 			<?php if ($provided_token !== '') : ?>
 				<input type="hidden" name="token" value="<?php echo synchyInstallerEscape($provided_token); ?>">
 			<?php endif; ?>
@@ -1839,8 +2129,125 @@ a{color:#1e7bc8}
 		<?php elseif ($restore_complete || $cleanup_complete) : ?>
 			<p>
 				<a href="<?php echo synchyInstallerEscape($destination_url . '/wp-admin/'); ?>">Open WordPress admin</a>
+				<?php if (!$cleanup_complete) : ?>
+					&middot; <a href="?<?php echo synchyInstallerEscape(http_build_query(array_filter(['token' => $provided_token, 'restart' => '1']))); ?>">Run the restore again</a>
+				<?php endif; ?>
 			</p>
 		<?php endif; ?>
 </div>
+<script>
+(function () {
+	var panel = document.getElementById('restore-progress');
+	var form = document.getElementById('restore-form');
+
+	if (!panel || !window.fetch || !window.URL) {
+		return; // The form still works as a plain submit.
+	}
+
+	var pageUrl = new URL(window.location.href);
+	pageUrl.searchParams.delete('restart');
+	var token = form && form.elements.token ? form.elements.token.value : '';
+
+	if (token) {
+		pageUrl.searchParams.set('token', token);
+	}
+
+	var statusUrl = new URL(pageUrl.href);
+	statusUrl.searchParams.set('status', '1');
+	var runId = '';
+	var done = false;
+	var startedAt = 0;
+	var find = function (name) { return panel.querySelector('[data-' + name + ']'); };
+	var note = find('note').textContent;
+
+	var render = function (status) {
+		find('stage').textContent = status.stage;
+		find('percent').textContent = status.percent + '%';
+		find('detail').textContent = status.detail;
+		panel.querySelector('progress').value = status.percent;
+		document.title = status.percent + '% - Restore';
+		startedAt = startedAt || Date.now() - Math.max(0, status.updated_at - status.started_at) * 1000;
+		var seconds = Math.floor((Date.now() - startedAt) / 1000);
+		find('elapsed').textContent = Math.floor(seconds / 60) + 'm ' + (seconds % 60) + 's';
+	};
+
+	var showResult = function () {
+		if (!done) {
+			done = true;
+			window.location.replace(pageUrl.href);
+		}
+	};
+
+	var poll = function () {
+		if (done) {
+			return;
+		}
+
+		statusUrl.searchParams.set('t', Date.now());
+		fetch(statusUrl.href, {cache: 'no-store'}).then(function (response) {
+			return response.json();
+		}).then(function (status) {
+			find('note').textContent = note;
+
+			// Ignore what an earlier run left behind until this one has started.
+			if (!done && (!runId || status.run === runId)) {
+				render(status);
+
+				if (status.state !== 'running') {
+					// Give the original request a moment to return the full result page.
+					window.setTimeout(showResult, runId ? 3000 : 0);
+					return;
+				}
+			}
+
+			window.setTimeout(poll, 1000);
+		}).catch(function () {
+			find('note').textContent = 'Cannot reach the server for status. Retrying; do not start another restore.';
+			window.setTimeout(poll, 3000);
+		});
+	};
+
+	if (panel.dataset.running === '1') {
+		poll();
+		return;
+	}
+
+	if (!form) {
+		return;
+	}
+
+	form.addEventListener('submit', function (event) {
+		if (!event.submitter || event.submitter.value !== 'run_restore') {
+			return;
+		}
+
+		event.preventDefault();
+		runId = Date.now().toString(36) + Math.random().toString(36).slice(2);
+		var data = new FormData(form);
+		data.set('action', 'run_restore');
+		data.set('run_id', runId);
+		form.hidden = true;
+		panel.hidden = false;
+		find('stage').textContent = 'Starting';
+		panel.scrollIntoView({block: 'center'});
+
+		fetch(pageUrl.href, {method: 'POST', body: data}).then(function (response) {
+			return response.text().then(function (html) {
+				// Anything else is a proxy or server error page: keep following the status instead.
+				if (!response.ok || html.indexOf('id="restore-progress"') === -1 || done) {
+					return;
+				}
+
+				done = true;
+				document.open();
+				document.write(html);
+				document.close();
+			});
+		}).catch(function () {});
+
+		window.setTimeout(poll, 500);
+	});
+})();
+</script>
 </body>
 </html>

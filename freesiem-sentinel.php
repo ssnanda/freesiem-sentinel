@@ -3,7 +3,7 @@
  * Plugin Name: freeSIEM Sentinel
  * Plugin URI: https://github.com/ssnanda/freesiem-sentinel
  * Description: Connects a WordPress site to freeSIEM Core for verification, local scanning, secure result uploads, command handling, and summary reporting.
- * Version: 1.0.169
+ * Version: 1.0.170
  * Update URI: https://github.com/ssnanda/freesiem-sentinel
  * Author: freesiem.com
  * Text Domain: freesiem-sentinel
@@ -13,7 +13,7 @@ if (!defined('ABSPATH')) {
 	exit;
 }
 
-define('FREESIEM_SENTINEL_VERSION', '1.0.169');
+define('FREESIEM_SENTINEL_VERSION', '1.0.170');
 define('FREESIEM_SENTINEL_SLUG', 'freesiem-sentinel');
 define('FREESIEM_SENTINEL_SYNCHY_PAGE', 'freesiem-synchy');
 define('FREESIEM_SENTINEL_OPTION', 'freesiem_sentinel_settings');
@@ -89,6 +89,11 @@ if (!function_exists('synchy_get_pages')) {
 	if (!$standalone_synchy_active) {
 	require_once FREESIEM_SENTINEL_PLUGIN_DIR . 'includes/synchy/synchy-runtime.php';
 	}
+}
+
+if (defined('WP_CLI') && WP_CLI) {
+	require_once FREESIEM_SENTINEL_PLUGIN_DIR . 'includes/class-restore-command.php';
+	WP_CLI::add_command('freesiem restore', 'Freesiem_Restore_Command');
 }
 
 register_activation_hook(__FILE__, ['Freesiem_Plugin', 'activate']);
