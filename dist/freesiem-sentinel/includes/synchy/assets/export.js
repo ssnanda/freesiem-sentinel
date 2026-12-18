@@ -48,7 +48,8 @@
 			.replace(/'/g, "&#039;");
 
 	const slugifyPackageName = (value) => {
-		const trimmed = value.trim();
+		const stripTimestamp = (name) => name.replace(/([-_. ]+\d{8}-\d{6})+$/, "");
+		const trimmed = stripTimestamp(value.trim());
 		const fallback = String(config.defaultPackageName || "synchy-export");
 		const withoutExt = trimmed.replace(/\.(zip|php|json)$/gi, "");
 		const slug = withoutExt
@@ -59,7 +60,7 @@
 			.replace(/^[-_.]+|[-_.]+$/g, "")
 			.toLowerCase();
 
-		return slug || fallback;
+		return `${stripTimestamp(slug) || fallback}-${config.packageTimestamp}`;
 	};
 
 	const stopTitleAttention = () => {

@@ -514,7 +514,25 @@ function synchy_get_default_package_name(): string
 		$host = 'site';
 	}
 
-	return 'synchy-' . $host . '-' . gmdate('Ymd-His');
+	return 'synchy-' . $host . '-' . wp_date('Ymd-His');
+}
+
+function synchy_strip_package_timestamp(string $value): string
+{
+	return (string) preg_replace('/([-_. ]+\d{8}-\d{6})+$/', '', trim($value));
+}
+
+/**
+ * The name an export gets when it runs: the chosen base name plus the current site date and time,
+ * so a saved name never carries an old date and exports never overwrite each other.
+ */
+function synchy_get_stamped_package_name(string $value): string
+{
+	$base = synchy_strip_package_timestamp($value);
+
+	return $base === ''
+		? synchy_get_default_package_name()
+		: synchy_strip_package_timestamp(synchy_sanitize_package_name($base)) . '-' . wp_date('Ymd-His');
 }
 
 function synchy_get_export_defaults(): array
@@ -606,8 +624,9 @@ function synchy_sanitize_export_options($value): array
 
 		if ($key === 'package_name') {
 			$raw = isset($value[$key]) ? (string) $value[$key] : '';
-			$raw = sanitize_text_field($raw);
-			$sanitized[$key] = trim($raw);
+			// Only the base name is stored; the date is added when the export runs.
+			$raw = synchy_strip_package_timestamp(sanitize_text_field($raw));
+			$sanitized[$key] = $raw === synchy_strip_package_timestamp(synchy_get_default_package_name()) ? '' : $raw;
 			continue;
 		}
 
@@ -642,10 +661,6 @@ function synchy_get_export_options(): array
 
 	$options = wp_parse_args($saved, synchy_get_export_defaults());
 	$options = synchy_sanitize_export_options($options);
-
-	if ($options['package_name'] === '') {
-		$options['package_name'] = synchy_get_default_package_name();
-	}
 
 	return $options;
 }
@@ -6059,7 +6074,7 @@ function synchy_get_export_filter_groups(): array
 		'exclude_existing_backups' => [
 			'label' => __('Existing backup archives', 'synchy'),
 			'description' => __('Prevent recursive backup-of-backup packages and stale restore artifacts.', 'synchy'),
-			'patterns' => ['wp-content/ai1wm-backups/', 'wp-content/updraft/', 'wp-content/backups/', 'wp-content/duplicator/', 'wp-content/uploads/synchy-backups/', 'wp-snapshots/'],
+			'patterns' => ['wp-content/ai1wm-backups/', 'wp-content/updraft/', 'wp-content/backups/', 'wp-content/duplicator/', 'wp-content/uploads/synchy-backups/', 'wp-content/uploads/synchy-sync/', 'wp-content/uploads/ajcore-backups/', 'wp-snapshots/'],
 		],
 		'exclude_dev_artifacts' => [
 			'label' => __('Development build artifacts', 'synchy'),
@@ -6080,8 +6095,6 @@ function synchy_get_export_filter_groups(): array
 				'*.sqlite',
 				'*.db',
 				'*.log',
-				'releases/',
-				'bin/',
 				'.git/',
 				'.DS_Store',
 			],
@@ -8302,11 +8315,7 @@ function synchy_start_export_job(array $raw_options, bool $force = false)
 
 	$options = synchy_sanitize_export_options($raw_options);
 
-	if ($options['package_name'] === '') {
-		$options['package_name'] = synchy_get_default_package_name();
-	}
-
-	$package_name = synchy_sanitize_package_name((string) $options['package_name']);
+	$package_name = synchy_get_stamped_package_name((string) $options['package_name']);
 	$output_directory_abs = synchy_resolve_output_directory_path((string) $options['output_directory']);
 	$output_directory_abs = wp_normalize_path(untrailingslashit($output_directory_abs));
 
@@ -13834,7 +13843,7 @@ function synchy_render_export_column(
 							class="regular-text"
 							name="<?php echo esc_attr(SYNCHY_EXPORT_OPTIONS); ?>[package_name]"
 							value="<?php echo esc_attr((string) $options['package_name']); ?>"
-							placeholder="<?php echo esc_attr($default_package_name); ?>"
+							placeholder="<?php echo esc_attr(synchy_strip_package_timestamp($default_package_name)); ?>"
 							data-synchy-package-name
 						/>
 					</div>
@@ -13857,9 +13866,7 @@ function synchy_render_export_import_page(array $current): void
 	$export_history = synchy_get_export_history();
 	$running_job = synchy_get_running_export_job();
 	$default_package_name = synchy_get_default_package_name();
-	$package_preview_base = (string) $options['package_name'] !== ''
-		? synchy_sanitize_package_name((string) $options['package_name'])
-		: $default_package_name;
+	$package_preview_base = synchy_get_stamped_package_name((string) $options['package_name']);
 	$archive_preview = $package_preview_base . '.zip';
 	$installer_preview = $package_preview_base . '-installer.php';
 	$manifest_preview = $package_preview_base . '-manifest.json';
@@ -16200,7 +16207,8 @@ add_action('admin_enqueue_scripts', function (string $hook_suffix): void {
 			'ajaxUrl' => admin_url('admin-ajax.php'),
 			'nonce' => wp_create_nonce('synchy_export_ajax'),
 			'currentJob' => synchy_build_job_response(synchy_get_running_export_job()),
-			'defaultPackageName' => synchy_get_default_package_name(),
+			'defaultPackageName' => synchy_strip_package_timestamp(synchy_get_default_package_name()),
+			'packageTimestamp' => wp_date('Ymd-His'),
 			'defaultStages' => synchy_get_export_stage_items([]),
 			'strings' => [
 				'filesProcessed' => __('Files processed:', 'synchy'),
